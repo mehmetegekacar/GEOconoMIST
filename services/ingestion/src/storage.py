@@ -2,6 +2,7 @@
 
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 
 import boto3
 from botocore.exceptions import ClientError
@@ -79,3 +80,29 @@ class S3Storage:
 
         logger.info("Uploaded dataset to s3://%s/%s", self.bucket, key)
         return key
+
+    def list_dataset_filenames(
+        self, start: datetime, end: datetime
+    ) -> set[str]:
+        """List object filenames in the UTC half-open interval [start, end)."""
+        if start.tzinfo is None or end.tzinfo is None:
+            raise ValueError("Date range bounds must be timezone-aware")
+        start = start.astimezone(timezone.utc)
+        end = end.astimezone(timezone.utc)
+        if end <= start:
+            raise ValueError("Date range end must be after start")
+
+        filenames: set[str] = set()
+        day = start.date()
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        while datetime.combine(day, datetime.min.time(), timezone.utc) < end:
+            prefix = (
+                f"raw/gdelt/events/year={day:%Y}/month={day:%m}/day={day:%d}/"
+            )
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+                for item in page.get("Contents", []):
+                    key = item.get("Key", "")
+                    if key.startswith(prefix):
+                        filenames.add(key.rsplit("/", 1)[-1])
+            day += timedelta(days=1)
+        return filenames

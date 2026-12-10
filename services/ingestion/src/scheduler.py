@@ -16,6 +16,7 @@ from src.download import download_dataset
 from src.storage import S3Storage
 
 logger = logging.getLogger(__name__)
+MAX_BACKFILL_PER_CYCLE = 10
 
 
 @dataclass
@@ -69,6 +70,7 @@ class DatasetScheduler:
         self.clock = clock
         self.sleep = sleep
         self.pending: dict[str, PendingDataset] = {}
+        self.backfill_urls: set[str] = set()
         self.completed: set[str] = set()
         self.failed: set[str] = set()
         self.flagged_unavailable: set[str] = set()
@@ -94,10 +96,26 @@ class DatasetScheduler:
                     pending.metadata.filename,
                 )
                 del self.pending[key]
-                continue
-            if now < pending.next_attempt_at:
-                continue
-            self._attempt_download(key, pending, now)
+                self.backfill_urls.discard(key)
+
+        live_due = [
+            key
+            for key, pending in self.pending.items()
+            if key not in self.backfill_urls and now >= pending.next_attempt_at
+        ]
+        backfill_due = sorted(
+            (
+                key
+                for key in self.backfill_urls
+                if key in self.pending
+                and now >= self.pending[key].next_attempt_at
+            ),
+            key=lambda key: self.pending[key].timestamp,
+        )[:MAX_BACKFILL_PER_CYCLE]
+        for key in live_due + backfill_due:
+            pending = self.pending.get(key)
+            if pending is not None:
+                self._attempt_download(key, pending, now)
 
     def run_forever(self) -> None:
         """Run scheduler cycles, sleeping for the configured polling interval."""
@@ -135,6 +153,27 @@ class DatasetScheduler:
             "Queued dataset %s; first download attempt at %s UTC",
             metadata.filename,
             eligible_at.isoformat(),
+        )
+
+    def enqueue_backfill(self, datasets: list[DatasetMetadata]) -> None:
+        """Queue historical datasets chronologically, ignoring known URLs."""
+        now = self._utc_now()
+        for metadata in sorted(
+            datasets,
+            key=lambda item: self._dataset_timestamp(item)
+            or datetime.max.replace(tzinfo=timezone.utc),
+        ):
+            if metadata.url in self.pending:
+                self.backfill_urls.add(metadata.url)
+                continue
+            before = len(self.pending)
+            self._enqueue(metadata, now)
+            if len(self.pending) > before:
+                self.backfill_urls.add(metadata.url)
+        logger.info(
+            "Queued %d historical datasets; %d are pending backfill",
+            len(datasets),
+            len(self.backfill_urls),
         )
 
     def _attempt_download(
@@ -175,6 +214,7 @@ class DatasetScheduler:
             logger.info("Download attempt succeeded for %s", pending.metadata.filename)
             self.completed.add(key)
             del self.pending[key]
+            self.backfill_urls.discard(key)
 
     def _retry_network_error(
         self, pending: PendingDataset, now: datetime, error: Exception
@@ -187,6 +227,7 @@ class DatasetScheduler:
             )
             self.failed.add(pending.metadata.url)
             self.pending.pop(pending.metadata.url, None)
+            self.backfill_urls.discard(pending.metadata.url)
             return
 
         pending.network_retries += 1
